@@ -47,8 +47,13 @@ type Space struct {
 	locked int
 
 	usesWildcards     bool
-	collisionHandlers *HashSet[*CollisionHandler, *CollisionHandler]
+	collisionHandlers *HashSet[handlerTypes, *CollisionHandler]
 	defaultHandler    *CollisionHandler
+
+	// collideInfo is the narrow phase's reusable CollisionInfo. A fresh one
+	// per candidate pair escaped to the heap through the BuiltinCollisionFuncs
+	// table call: one allocation per pair per step.
+	collideInfo CollisionInfo
 
 	skipPostStep      bool
 	postStepCallbacks []*PostStepCallback
@@ -85,17 +90,9 @@ func NewSpace() *Space {
 		cachedArbiters:       NewHashSet[ShapePair, *Arbiter](arbiterSetEql),
 		pooledArbiters:       sync.Pool{New: func() any { return &Arbiter{} }},
 		constraints:          []*Constraint{},
-		collisionHandlers: NewHashSet[*CollisionHandler, *CollisionHandler](func(a, b *CollisionHandler) bool {
-			if a.TypeA == b.TypeA && a.TypeB == b.TypeB {
-				return true
-			}
-			if a.TypeB == b.TypeA && a.TypeA == b.TypeB {
-				return true
-			}
-			return false
-		}),
-		postStepCallbacks: []*PostStepCallback{},
-		defaultHandler:    &CollisionHandlerDoNothing,
+		collisionHandlers:    NewHashSet[handlerTypes, *CollisionHandler](handlerSetEql),
+		postStepCallbacks:    []*PostStepCallback{},
+		defaultHandler:       &CollisionHandlerDoNothing,
 	}
 	for range POOLED_BUFFER_SIZE {
 		space.pooledArbiters.Put(&Arbiter{})
@@ -415,15 +412,20 @@ func SpaceCollideShapesFunc(obj any, b *Shape, collisionId uint32, vspace any) u
 	}
 
 	// Narrow-phase collision detection.
-	info := Collide(a, b, collisionId, space.ContactBufferGetArray())
+	info := &space.collideInfo
+	collideInto(info, a, b, collisionId, space.ContactBufferGetArray())
+	// The callbacks below run user code: take what the rest of this function
+	// needs from the shared info now.
+	count := info.count
+	collisionId = info.collisionId
 
-	if info.count == 0 {
+	if count == 0 {
 		// shapes are not colliding
-		return info.collisionId
+		return collisionId
 	}
 
 	//  Push contacts
-	space.PushContacts(info.count)
+	space.PushContacts(count)
 
 	// Get an arbiter from space->arbiterSet for the two shapes.
 	// This is where the persistent contact magic comes from.
@@ -434,7 +436,7 @@ func SpaceCollideShapesFunc(obj any, b *Shape, collisionId uint32, vspace any) u
 		arb.Init(shapes.a, shapes.b)
 		return arb
 	})
-	arb.Update(&info, space)
+	arb.Update(info, space)
 
 	if arb.state == CP_ARBITER_STATE_FIRST_COLLISION && !arb.handler.BeginFunc(arb, space, arb.handler.UserData) {
 		arb.Ignore()
@@ -453,7 +455,7 @@ func SpaceCollideShapesFunc(obj any, b *Shape, collisionId uint32, vspace any) u
 		!(a.body.m == INFINITY && b.body.m == INFINITY) {
 		space.arbiters = append(space.arbiters, arb)
 	} else {
-		space.PopContacts(info.count)
+		space.PopContacts(count)
 		arb.contacts = nil
 		arb.count = 0
 
@@ -466,7 +468,7 @@ func SpaceCollideShapesFunc(obj any, b *Shape, collisionId uint32, vspace any) u
 
 	// Time stamp the arbiter so we know it was used recently.
 	arb.stamp = space.stamp
-	return info.collisionId
+	return collisionId
 }
 
 func (space *Space) PushFreshContactBuffer() {
@@ -837,9 +839,17 @@ func (space *Space) PopContacts(count int) {
 	space.contactBuffersHead.numContacts -= count
 }
 
+// handlerTypes is the collisionHandlers key. It is a value, not a
+// *CollisionHandler, so a lookup allocates nothing: the set compares keys
+// through a func value, which moved every pointer key to the heap.
+type handlerTypes struct{ a, b CollisionType }
+
+func handlerSetEql(key handlerTypes, h *CollisionHandler) bool {
+	return (key.a == h.TypeA && key.b == h.TypeB) || (key.b == h.TypeA && key.a == h.TypeB)
+}
+
 func (space *Space) LookupHandler(a, b CollisionType, defaultHandler *CollisionHandler) *CollisionHandler {
-	types := &CollisionHandler{TypeA: a, TypeB: b}
-	handler := space.collisionHandlers.Find(HashPair(HashValue(a), HashValue(b)), types)
+	handler := space.collisionHandlers.Find(HashPair(HashValue(a), HashValue(b)), handlerTypes{a, b})
 	if handler != nil {
 		return handler
 	}
@@ -849,7 +859,7 @@ func (space *Space) LookupHandler(a, b CollisionType, defaultHandler *CollisionH
 func (space *Space) NewCollisionHandler(collisionTypeA, collisionTypeB CollisionType) *CollisionHandler {
 	hash := HashPair(HashValue(collisionTypeA), HashValue(collisionTypeB))
 	handler := &CollisionHandler{collisionTypeA, collisionTypeB, DefaultBegin, DefaultPreSolve, DefaultPostSolve, DefaultSeparate, nil}
-	return space.collisionHandlers.Insert(hash, handler, func(a *CollisionHandler) *CollisionHandler { return a })
+	return space.collisionHandlers.Insert(hash, handlerTypes{collisionTypeA, collisionTypeB}, func(handlerTypes) *CollisionHandler { return handler })
 }
 
 func (space *Space) NewWildcardCollisionHandler(collisionType CollisionType) *CollisionHandler {
@@ -857,7 +867,7 @@ func (space *Space) NewWildcardCollisionHandler(collisionType CollisionType) *Co
 
 	hash := HashPair(HashValue(collisionType), HashValue(WILDCARD_COLLISION_TYPE))
 	handler := &CollisionHandler{collisionType, WILDCARD_COLLISION_TYPE, AlwaysCollide, AlwaysCollide, DoNothing, DoNothing, nil}
-	return space.collisionHandlers.Insert(hash, handler, func(a *CollisionHandler) *CollisionHandler { return a })
+	return space.collisionHandlers.Insert(hash, handlerTypes{collisionType, WILDCARD_COLLISION_TYPE}, func(handlerTypes) *CollisionHandler { return handler })
 }
 
 func (space *Space) UseWildcardDefaultHandler() {

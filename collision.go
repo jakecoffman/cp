@@ -497,7 +497,15 @@ var BuiltinCollisionFuncs = [9]CollisionFunc{
 
 // Collide performs a collision between two shapes
 func Collide(a, b *Shape, collisionID uint32, contacts []Contact) CollisionInfo {
-	info := CollisionInfo{
+	var info CollisionInfo
+	collideInto(&info, a, b, collisionID, contacts)
+	return info
+}
+
+// collideInto is Collide writing into info, so the space's narrow phase can
+// reuse one CollisionInfo instead of allocating one per candidate pair.
+func collideInto(info *CollisionInfo, a, b *Shape, collisionID uint32, contacts []Contact) {
+	*info = CollisionInfo{
 		a:           a,
 		b:           b,
 		collisionId: collisionID,
@@ -508,11 +516,7 @@ func Collide(a, b *Shape, collisionID uint32, contacts []Contact) CollisionInfo 
 	if a.Order() > b.Order() {
 		info.a = b
 		info.b = a
-	} else {
-		info.a = a
-		info.b = b
 	}
 
-	BuiltinCollisionFuncs[info.a.Order()+info.b.Order()*SHAPE_TYPE_NUM](&info)
-	return info
+	BuiltinCollisionFuncs[info.a.Order()+info.b.Order()*SHAPE_TYPE_NUM](info)
 }
